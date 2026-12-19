@@ -371,22 +371,39 @@ func (m Migrator) AlterColumn(value interface{}, field string) error {
 					}
 				}
 
+				columnAutoIncrement, _ := fieldColumnType.AutoIncrement()
+				if columnAutoIncrement {
+					currentSchema, table := m.CurrentSchema(stmt, stmt.Table)
+					var schemaName, tableName string
+					var identity bool
+					if err := m.queryRaw(
+						`SELECT table_schema, table_name, is_identity = 'YES' FROM information_schema.columns
+						 WHERE table_schema = ? AND table_name = ? AND column_name = ?`,
+						currentSchema, table, field.DBName).Row().Scan(&schemaName, &tableName, &identity); err != nil {
+						return err
+					}
+					// Target the relation we inspected, even if a temporary table shadows it.
+					stmt.TableExpr = &clause.Expr{SQL: pgx.Identifier{schemaName, tableName}.Sanitize()}
+					if identity {
+						return m.alterIdentityColumn(stmt, field, fieldColumnType)
+					}
+				}
+
 				// not same, migrate
 				if !isSameType {
-					filedColumnAutoIncrement, _ := fieldColumnType.AutoIncrement()
-					if field.AutoIncrement && filedColumnAutoIncrement { // update
+					if field.AutoIncrement && columnAutoIncrement { // update
 						serialDatabaseType, _ := getSerialDatabaseType(fileType.SQL)
 						if t, _ := fieldColumnType.ColumnType(); t != serialDatabaseType {
 							if err := m.UpdateSequence(m.DB, stmt, field, serialDatabaseType); err != nil {
 								return err
 							}
 						}
-					} else if field.AutoIncrement && !filedColumnAutoIncrement { // create
+					} else if field.AutoIncrement && !columnAutoIncrement { // create
 						serialDatabaseType, _ := getSerialDatabaseType(fileType.SQL)
 						if err := m.CreateSequence(m.DB, stmt, field, serialDatabaseType); err != nil {
 							return err
 						}
-					} else if !field.AutoIncrement && filedColumnAutoIncrement { // delete
+					} else if !field.AutoIncrement && columnAutoIncrement { // delete
 						if err := m.DeleteSequence(m.DB, stmt, field, fileType); err != nil {
 							return err
 						}
@@ -402,7 +419,7 @@ func (m Migrator) AlterColumn(value interface{}, field string) error {
 						if err := m.DB.Exec("ALTER TABLE ? ALTER COLUMN ? SET NOT NULL", m.CurrentTable(stmt), clause.Column{Name: field.DBName}).Error; err != nil {
 							return err
 						}
-					} else {
+					} else if pk, _ := fieldColumnType.PrimaryKey(); !pk {
 						if err := m.DB.Exec("ALTER TABLE ? ALTER COLUMN ? DROP NOT NULL", m.CurrentTable(stmt), clause.Column{Name: field.DBName}).Error; err != nil {
 							return err
 						}
@@ -445,6 +462,47 @@ func (m Migrator) AlterColumn(value interface{}, field string) error {
 	}
 	m.resetPreparedStmts()
 	return nil
+}
+
+// PostgreSQL manages the sequence and NOT NULL constraint of identity columns.
+func (m Migrator) alterIdentityColumn(stmt *gorm.Statement, field *schema.Field, existing *migrator.ColumnType) error {
+	target := m.DataTypeOf(field)
+	gen, _ := generatedColumnOf(field)
+	if serialType, ok := getSerialDatabaseType(target); ok {
+		target = serialType
+	} else if gen.identity {
+		target = Dialector{}.getSchemaIntType(field)
+	}
+
+	column := gorm.Expr(pgx.Identifier{field.DBName}.Sanitize())
+	args := []interface{}{m.CurrentTable(stmt)}
+	var changes []string
+	// Only remove an existing identity when auto-increment is explicitly disabled.
+	if _, explicit := field.TagSettings["AUTOINCREMENT"]; explicit && !field.AutoIncrement && !gen.identity {
+		changes = append(changes, "ALTER COLUMN ? DROP IDENTITY")
+		args = append(args, column)
+		if pk, _ := existing.PrimaryKey(); !pk && !field.PrimaryKey && !field.NotNull {
+			changes = append(changes, "ALTER COLUMN ? DROP NOT NULL")
+			args = append(args, column)
+		}
+	}
+	if current, _ := existing.ColumnType(); current != target {
+		changes = append(changes, "ALTER COLUMN ? TYPE ?")
+		args = append(args, column, clause.Expr{SQL: target})
+	}
+	if field.HasDefaultValue && field.DefaultValue != "" && field.DefaultValue != "(-)" {
+		value := field.DefaultValue
+		if field.DefaultValueInterface != nil {
+			value = m.Dialector.Explain("$1", field.DefaultValueInterface)
+		}
+		changes = append(changes, "ALTER COLUMN ? SET DEFAULT ?")
+		args = append(args, column, clause.Expr{SQL: value})
+	}
+	if len(changes) == 0 {
+		return nil
+	}
+	// Keep the identity and sequence intact if any part of the change fails.
+	return m.DB.Exec("ALTER TABLE ? "+strings.Join(changes, ", "), args...).Error
 }
 
 func (m Migrator) modifyColumn(stmt *gorm.Statement, field *schema.Field, targetType clause.Expr, existingColumn *migrator.ColumnType) error {
@@ -736,13 +794,13 @@ func (m Migrator) DeleteSequence(tx *gorm.DB, stmt *gorm.Statement, field *schem
 
 func (m Migrator) getColumnSequenceName(tx *gorm.DB, stmt *gorm.Statement, field *schema.Field) (
 	sequenceName string, err error) {
-	_, table := m.CurrentSchema(stmt, stmt.Table)
+	currentSchema, table := m.CurrentSchema(stmt, stmt.Table)
 
 	// DefaultValueValue is reset by ColumnTypes, search again.
 	var columnDefault string
 	err = tx.Raw(
-		`SELECT column_default FROM information_schema.columns WHERE table_name = ? AND column_name = ?`,
-		table, field.DBName).Scan(&columnDefault).Error
+		`SELECT column_default FROM information_schema.columns WHERE table_schema = ? AND table_name = ? AND column_name = ?`,
+		currentSchema, table, field.DBName).Scan(&columnDefault).Error
 
 	if err != nil {
 		return
