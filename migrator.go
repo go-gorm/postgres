@@ -670,25 +670,26 @@ func (m Migrator) CurrentSchema(stmt *gorm.Statement, table string) (interface{}
 func (m Migrator) CreateSequence(tx *gorm.DB, stmt *gorm.Statement, field *schema.Field,
 	serialDatabaseType string) (err error) {
 
-	_, table := m.CurrentSchema(stmt, stmt.Table)
-	tableName := table.(string)
-
-	sequenceName := strings.Join([]string{tableName, field.DBName, "seq"}, "_")
-	if err = tx.Exec(`CREATE SEQUENCE IF NOT EXISTS ? AS ?`, clause.Expr{SQL: sequenceName},
+	schemaName, table := m.CurrentSchema(stmt, stmt.Table)
+	sequence := clause.Table{Name: strings.Join([]string{table.(string), field.DBName, "seq"}, "_")}
+	if name, ok := schemaName.(string); ok {
+		sequence.Name = name + "." + sequence.Name
+	}
+	if err = tx.Exec(`CREATE SEQUENCE IF NOT EXISTS ? AS ?`, sequence,
 		clause.Expr{SQL: serialDatabaseType}).Error; err != nil {
 		return err
 	}
 
-	if err := tx.Exec("ALTER TABLE ? ALTER COLUMN ? SET DEFAULT nextval('?')",
-		clause.Expr{SQL: tableName}, clause.Expr{SQL: field.DBName}, clause.Expr{SQL: sequenceName}).Error; err != nil {
+	column := clause.Column{Name: field.DBName}
+	// nextval takes the quoted sequence name as a string literal in the default expression.
+	sequenceLiteral := strings.ReplaceAll(stmt.Quote(sequence), `\`, `\\`)
+	sequenceLiteral = strings.ReplaceAll(sequenceLiteral, "'", "''")
+	if err := tx.Exec("ALTER TABLE ? ALTER COLUMN ? SET DEFAULT nextval(E'?')",
+		m.CurrentTable(stmt), column, clause.Expr{SQL: sequenceLiteral}).Error; err != nil {
 		return err
 	}
 
-	if err := tx.Exec("ALTER SEQUENCE ? OWNED BY ?.?",
-		clause.Expr{SQL: sequenceName}, clause.Expr{SQL: tableName}, clause.Expr{SQL: field.DBName}).Error; err != nil {
-		return err
-	}
-	return
+	return tx.Exec("ALTER SEQUENCE ? OWNED BY ?.?", sequence, m.CurrentTable(stmt), column).Error
 }
 
 func (m Migrator) UpdateSequence(tx *gorm.DB, stmt *gorm.Statement, field *schema.Field,
