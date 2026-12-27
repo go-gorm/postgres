@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -383,7 +384,8 @@ func (m Migrator) AlterColumn(value interface{}, field string) error {
 						}
 					} else if field.AutoIncrement && !filedColumnAutoIncrement { // create
 						serialDatabaseType, _ := getSerialDatabaseType(fileType.SQL)
-						if err := m.CreateSequence(m.DB, stmt, field, serialDatabaseType); err != nil {
+						oldType, _ := fieldColumnType.ColumnType()
+						if err := m.enableAutoIncrement(stmt, field, oldType, serialDatabaseType); err != nil {
 							return err
 						}
 					} else if !field.AutoIncrement && filedColumnAutoIncrement { // delete
@@ -468,6 +470,55 @@ func (m Migrator) modifyColumn(stmt *gorm.Statement, field *schema.Field, target
 		return err
 	}
 	return nil
+}
+
+func (m Migrator) enableAutoIncrement(stmt *gorm.Statement, field *schema.Field, oldType, newType string) error {
+	migrate := func(tx *gorm.DB) error {
+		if oldType != newType {
+			if err := tx.Exec("ALTER TABLE ? ALTER COLUMN ? TYPE ?",
+				m.CurrentTable(stmt), clause.Column{Name: field.DBName}, clause.Expr{SQL: newType}).Error; err != nil {
+				return err
+			}
+		}
+		if err := m.CreateSequence(tx, stmt, field, newType); err != nil || tx.DryRun {
+			return err
+		}
+		return m.advanceColumnSequence(tx, stmt, field)
+	}
+	if m.DB.DryRun {
+		return migrate(m.DB)
+	}
+	return m.DB.Transaction(migrate)
+}
+
+func (m Migrator) advanceColumnSequence(tx *gorm.DB, stmt *gorm.Statement, field *schema.Field) error {
+	tableName := stmt.Quote(stmt.Table)
+	if stmt.TableExpr != nil {
+		tableName = stmt.TableExpr.SQL
+	}
+
+	var defaultSequence string
+	if err := tx.Raw(`
+		SELECT dep.refobjid::regclass::text
+		FROM pg_attrdef def
+		JOIN pg_attribute a ON a.attrelid = def.adrelid AND a.attnum = def.adnum
+		JOIN pg_depend dep ON dep.classid = 'pg_attrdef'::regclass AND dep.objid = def.oid
+		WHERE def.adrelid = ?::regclass AND a.attname = ?
+		  AND dep.refclassid = 'pg_class'::regclass AND dep.deptype = 'n'`, tableName, field.DBName).Row().Scan(&defaultSequence); err != nil {
+		return err
+	}
+
+	seq := clause.Expr{SQL: defaultSequence}
+	var restartAt sql.NullInt64
+	if err := tx.Raw(`
+		SELECT CASE WHEN max_id > last_value OR (max_id = last_value AND NOT is_called)
+		            THEN max_id + 1 END
+		FROM (SELECT MAX(?)::bigint AS max_id FROM ?) AS existing, ?`,
+		clause.Column{Name: field.DBName}, m.CurrentTable(stmt), seq).Row().Scan(&restartAt); err != nil || !restartAt.Valid {
+		return err
+	}
+
+	return tx.Exec("ALTER SEQUENCE ? RESTART WITH ?", seq, clause.Expr{SQL: strconv.FormatInt(restartAt.Int64, 10)}).Error
 }
 
 func (m Migrator) HasConstraint(value interface{}, name string) bool {
