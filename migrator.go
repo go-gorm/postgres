@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 	"gorm.io/gorm/migrator"
@@ -644,12 +645,38 @@ func (m Migrator) GetRows(currentSchema interface{}, table interface{}) (*sql.Ro
 
 	return m.DB.Session(&gorm.Session{}).Table(name).Limit(1).Scopes(func(d *gorm.DB) *gorm.DB {
 		dialector, _ := m.Dialector.(Dialector)
-		// use simple protocol
-		if !m.DB.PrepareStmt && (dialector.Config != nil && (dialector.Config.DriverName == "" || dialector.Config.DriverName == "pgx")) {
-			d.Statement.Vars = append([]interface{}{pgx.QueryExecModeSimpleProtocol}, d.Statement.Vars...)
+		if dialector.Config == nil || (dialector.DriverName != "" && dialector.DriverName != "pgx") {
+			return d
 		}
+		// A supplied pool without a driver name may not accept pgx options.
+		if m.DB.PrepareStmt && dialector.Conn != nil && dialector.DriverName == "" {
+			db, ok := dialector.Conn.(*sql.DB)
+			if !ok {
+				return d
+			}
+			if _, ok := db.Driver().(*stdlib.Driver); !ok {
+				return d
+			}
+		}
+		// DDL can change the result columns of SELECT *. Skip both statement
+		// caches for this metadata query, keeping the current transaction.
+		d.Statement.ConnPool = unpreparedPool(d.Statement.ConnPool)
+		d.Statement.Vars = append([]interface{}{pgx.QueryExecModeSimpleProtocol}, d.Statement.Vars...)
 		return d
 	}).Rows()
+}
+
+func unpreparedPool(pool gorm.ConnPool) gorm.ConnPool {
+	for {
+		switch p := pool.(type) {
+		case *gorm.PreparedStmtDB:
+			pool = p.ConnPool
+		case *gorm.PreparedStmtTX:
+			pool = p.Tx
+		default:
+			return pool
+		}
+	}
 }
 
 func (m Migrator) CurrentSchema(stmt *gorm.Statement, table string) (interface{}, interface{}) {
